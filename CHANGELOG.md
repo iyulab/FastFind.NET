@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-04
+
 ### Fixed
 
 **The first engines of a process can be created from several threads at once.** The first `FastFinder.CreateSearchEngine` loads the platform
