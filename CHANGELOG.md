@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+**The first engines of a process can be created from several threads at once.** The first `FastFinder.CreateSearchEngine` loads the platform
+assembly, which registers its factory. A second call that arrived during that load did not wait for it, found no factory yet and threw
+`PlatformNotSupportedException` («No search engine implementation available for platform …») on a platform that has one. Such a call now waits
+for the load to end; `FastFinder.ValidateSystem` does too.
+
 ## [2.7.0] - 2026-11-15
 
 ### Known limitations

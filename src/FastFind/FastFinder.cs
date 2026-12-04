@@ -12,7 +12,9 @@ public static class FastFinder
 {
     private static readonly Dictionary<PlatformType, Func<SearchEngineOptions, ISearchEngine>> _factories = new();
     private static readonly Lock _factoryLock = new();
-    private static volatile bool _platformAssemblyLoadAttempted = false;
+    // Started is read and written under _platformLoadLock only; ended is what a caller may pass on without the lock.
+    private static bool _platformAssemblyLoadStarted;
+    private static volatile bool _platformAssemblyLoadEnded;
     private static readonly Lock _platformLoadLock = new();
 
     /// <summary>
@@ -29,22 +31,25 @@ public static class FastFinder
     /// <summary>
     /// Ensures the platform-specific assembly is loaded and its factory is registered.
     /// This resolves Issue #6 where ModuleInitializer doesn't run until the assembly is loaded.
+    /// A call that arrives while another thread is loading waits for it: until the load has ended the
+    /// registry is empty, and an empty registry reads as a platform that has no engine.
     /// </summary>
     private static void EnsurePlatformAssemblyLoaded()
     {
-        if (_platformAssemblyLoadAttempted) return;
+        if (_platformAssemblyLoadEnded) return;
 
         lock (_platformLoadLock)
         {
-            if (_platformAssemblyLoadAttempted) return;
-            _platformAssemblyLoadAttempted = true;
+            // Started while this thread holds the lock: the load has ended, or this call comes from inside it.
+            if (_platformAssemblyLoadStarted) return;
+            _platformAssemblyLoadStarted = true;
 
-            var currentPlatform = GetCurrentPlatform();
-
-            if (_platformAssemblyNames.TryGetValue(currentPlatform, out var assemblyName))
+            if (_platformAssemblyNames.TryGetValue(GetCurrentPlatform(), out var assemblyName))
             {
                 TryLoadPlatformAssembly(assemblyName);
             }
+
+            _platformAssemblyLoadEnded = true;
         }
     }
 
@@ -284,7 +289,11 @@ public static class FastFinder
         try
         {
             var platformType = GetCurrentPlatform();
-            var isSupported = _factories.ContainsKey(platformType) || _factories.ContainsKey(PlatformType.CrossPlatform);
+            bool isSupported;
+            lock (_factoryLock)
+            {
+                isSupported = _factories.ContainsKey(platformType) || _factories.ContainsKey(PlatformType.CrossPlatform);
+            }
             
             // Check .NET version
             var version = Environment.Version;
