@@ -135,7 +135,7 @@ internal class UnixSearchEngineImpl : ISearchEngine
     private volatile bool _isIndexing;
     private volatile bool _isMonitoring;
     private long _totalIndexedFiles;
-    private int _monitoringCapLogged;
+    private readonly FullIndexNotice _fullIndexNotice = new();
 
     // The attributes of the directories above the changes the monitor reports, so a burst reads each once.
     private readonly DirectoryAttributeCache _directoryAttributes = new();
@@ -230,6 +230,7 @@ internal class UnixSearchEngineImpl : ISearchEngine
 
         _isIndexing = true;
         _currentIndexingOptions = options;
+        _fullIndexNotice.Reset();
         _directoryAttributes.Clear();
         _indexingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var linkedToken = _indexingCts.Token;
@@ -801,7 +802,15 @@ internal class UnixSearchEngineImpl : ISearchEngine
     private async Task RemoveIndexEntryAsync(string path)
     {
         await _index.RemoveTreeAsync(path).ConfigureAwait(false);
-        Interlocked.Exchange(ref _totalIndexedFiles, _index.Count);
+        CountMonitoredChange();
+    }
+
+    /// <summary>The statistic describes the index, which monitoring changes after the pass is over.</summary>
+    private void CountMonitoredChange()
+    {
+        var count = _index.Count;
+        Interlocked.Exchange(ref _totalIndexedFiles, count);
+        _fullIndexNotice.Observe(count, _currentIndexingOptions?.MaxFileCount);
     }
 
     /// <summary>
@@ -820,7 +829,7 @@ internal class UnixSearchEngineImpl : ISearchEngine
                 oldPath, newPath);
         }
 
-        Interlocked.Exchange(ref _totalIndexedFiles, _index.Count);
+        CountMonitoredChange();
     }
 
     private async Task UpdateIndexEntryAsync(string path)
@@ -885,19 +894,20 @@ internal class UnixSearchEngineImpl : ISearchEngine
 
                     var outcome = await IndexingAdmission.IndexMonitoredAsync(
                         _index, item, options, beneathSkippedDirectory: beneathSkipped).ConfigureAwait(false);
-                    if (outcome != MonitoredOutcome.CapReached)
+                    if (outcome == MonitoredOutcome.CapReached)
                     {
-                        Interlocked.Exchange(ref _monitoringCapLogged, 0);
-                    }
-                    else if (Interlocked.Exchange(ref _monitoringCapLogged, 1) == 0)
-                    {
-                        _logger.LogWarning(
-                            "The index holds MaxFileCount ({MaxFileCount}) items; files created after the pass are not added until some are removed.",
-                            options.MaxFileCount);
+                        if (_fullIndexNotice.FirstRefusal())
+                        {
+                            _logger.LogWarning(
+                                "The index holds MaxFileCount ({MaxFileCount}) items; files created after the pass are not added until some are removed.",
+                                options.MaxFileCount);
+                        }
+
+                        _logger.LogDebug("Not added, the index is full: {Path}", path);
                     }
                 }
 
-                Interlocked.Exchange(ref _totalIndexedFiles, _index.Count);
+                CountMonitoredChange();
             }
         }
         catch (Exception ex)

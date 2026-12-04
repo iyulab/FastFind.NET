@@ -86,7 +86,10 @@ internal class WindowsSearchEngineImpl : ISearchEngine
     // What the searches answered so far have measured: count, matches, and how long they took.
     private readonly SearchTimingTally _searchTiming = new();
     private long _totalIndexedFiles = 0;
-    private int _monitoringCapLogged;
+    private readonly FullIndexNotice _fullIndexNotice = new();
+
+    // Reported changes the processing task counted instead of applying, because the engine was being disposed.
+    private volatile int _changesNotApplied;
 
     // The attributes of the directories above the changes the monitor reports, so a burst reads each once.
     private readonly DirectoryAttributeCache _directoryAttributes = new();
@@ -170,6 +173,7 @@ internal class WindowsSearchEngineImpl : ISearchEngine
         }
 
         _currentIndexingOptions = options;
+        _fullIndexNotice.Reset();
         _directoryAttributes.Clear();
 
         // A search that arrives before the index has anything to say is answered from the disk; tell
@@ -831,12 +835,23 @@ internal class WindowsSearchEngineImpl : ISearchEngine
     /// </summary>
     private async Task ProcessFileChangesAsync(CancellationToken cancellationToken)
     {
-        await foreach (var change in _fileChangeReader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        await foreach (var change in _fileChangeReader.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
         {
+            // The engine is being disposed: what is still queued is counted, and said once by Dispose.
+            if (cancellationToken.IsCancellationRequested)
+            {
+                _changesNotApplied++;
+                continue;
+            }
+
             try
             {
                 await ProcessFileChangeAsync(change, cancellationToken).ConfigureAwait(false);
                 FileChanged?.Invoke(this, change);
+            }
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            {
+                _changesNotApplied++;
             }
             catch (Exception ex)
             {
@@ -942,7 +957,9 @@ internal class WindowsSearchEngineImpl : ISearchEngine
         }
 
         // The statistic describes the index, which monitoring changes after the pass is over.
-        Interlocked.Exchange(ref _totalIndexedFiles, _searchIndex.Count);
+        var count = _searchIndex.Count;
+        Interlocked.Exchange(ref _totalIndexedFiles, count);
+        _fullIndexNotice.Observe(count, _currentIndexingOptions?.MaxFileCount);
     }
 
     /// <summary>
@@ -968,16 +985,14 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             _searchIndex, item, options, cancellationToken, beneathSkippedDirectory: beneathSkipped).ConfigureAwait(false);
         if (outcome == MonitoredOutcome.CapReached)
         {
-            if (Interlocked.Exchange(ref _monitoringCapLogged, 1) == 0)
+            if (_fullIndexNotice.FirstRefusal())
             {
                 _logger.LogWarning(
                     "The index holds MaxFileCount ({MaxFileCount}) items; files created after the pass are not added until some are removed.",
                     options.MaxFileCount);
             }
-        }
-        else
-        {
-            Interlocked.Exchange(ref _monitoringCapLogged, 0);
+
+            _logger.LogDebug("Not added, the index is full: {Path}", item.FullPath);
         }
     }
 
@@ -1020,6 +1035,22 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             throw new ObjectDisposedException(nameof(WindowsSearchEngineImpl));
     }
 
+    /// <summary>Whether the index holds its entries somewhere that stays when the engine is gone.</summary>
+    private bool IndexOutlivesEngine => _searchIndex is not WindowsSearchIndex { Persistence: null };
+
+    /// <summary>Waits, at most <paramref name="limit"/>, until every queued change has been applied.</summary>
+    private void DrainFileChanges(TimeSpan limit)
+    {
+        try
+        {
+            _fileChangeProcessingTask?.Wait(limit);
+        }
+        catch (AggregateException ex)
+        {
+            _logger.LogWarning(ex, "Applying the queued changes failed");
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -1027,10 +1058,14 @@ internal class WindowsSearchEngineImpl : ISearchEngine
 
         _disposed = true;
 
-        // Complete channel first so the processing task can drain remaining items
+        // The processing task ends when the queue is empty and nothing can be added to it.
         _fileChangeWriter.TryComplete();
 
-        // Cancel engine lifetime CTS to stop _fileChangeProcessingTask
+        // An index that outlives this engine keeps what is queued now; one in memory goes with it, and nothing is waited for.
+        if (IndexOutlivesEngine)
+            DrainFileChanges(TimeSpan.FromSeconds(2));
+
+        // Whatever is still queued is counted instead of applied.
         try { _engineLifetimeCts.Cancel(); }
         catch (ObjectDisposedException) { }
 
@@ -1073,6 +1108,13 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             {
                 _logger.LogWarning(ex, "Exception during disposal cleanup");
             }
+        }
+
+        if (_changesNotApplied > 0 && IndexOutlivesEngine)
+        {
+            _logger.LogWarning(
+                "{Count} reported changes were not applied before the engine was disposed; the index may disagree with the file system until the next pass.",
+                _changesNotApplied);
         }
 
         // Dispose resources

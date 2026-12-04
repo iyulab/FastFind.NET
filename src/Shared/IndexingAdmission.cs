@@ -189,6 +189,32 @@ internal static class IndexingAdmission
     }
 }
 
+/// <summary>
+/// Whether an engine should say that its index is full: once, and again only after the index has had room.
+/// </summary>
+/// <remarks>
+/// A full index on a busy drive refuses several changes a second, between changes it applies and changes the
+/// options refuse. None of those make room, so none of them make the fact worth saying again. Room is one in a
+/// hundred of the cap (at least one item): an index that loses and gains a few entries at its ceiling stays full.
+/// </remarks>
+internal sealed class FullIndexNotice
+{
+    private int _said;
+
+    /// <summary>True for the first refusal since the index had room; the caller says it then.</summary>
+    public bool FirstRefusal() => Interlocked.Exchange(ref _said, 1) == 0;
+
+    /// <summary>Takes the number of items the index holds after a change.</summary>
+    public void Observe(long count, int? cap)
+    {
+        if (cap is { } ceiling && count <= ceiling - Math.Max(1, ceiling / 100))
+            Reset();
+    }
+
+    /// <summary>A new pass reads the index again, and what it finds is said again.</summary>
+    public void Reset() => Interlocked.Exchange(ref _said, 0);
+}
+
 /// <summary>What became of an item a monitor reported.</summary>
 internal enum MonitoredOutcome
 {

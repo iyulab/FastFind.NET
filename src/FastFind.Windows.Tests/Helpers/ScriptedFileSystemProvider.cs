@@ -68,10 +68,20 @@ internal sealed class ScriptedFileSystemProvider : IFileSystemProvider
     /// <summary>Every path <see cref="GetFileInfoAsync"/> (and so the default <c>GetAttributesAsync</c>) was asked about, in order.</summary>
     public System.Collections.Concurrent.ConcurrentQueue<string> InfoRequests { get; } = new();
 
-    public Task<FileItem?> GetFileInfoAsync(string filePath, CancellationToken cancellationToken = default)
+    /// <summary>A path whose <see cref="GetFileInfoAsync"/> waits for <see cref="ReleaseInfo"/> (or its cancellation).</summary>
+    public string? HeldPath { get; set; }
+
+    private readonly TaskCompletionSource _info = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Lets the request for <see cref="HeldPath"/> be answered.</summary>
+    public void ReleaseInfo() => _info.TrySetResult();
+
+    public async Task<FileItem?> GetFileInfoAsync(string filePath, CancellationToken cancellationToken = default)
     {
         InfoRequests.Enqueue(filePath);
-        return Task.FromResult(OnDisk.TryGetValue(filePath, out var item) ? item : null);
+        if (string.Equals(filePath, HeldPath, StringComparison.OrdinalIgnoreCase))
+            await _info.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return OnDisk.TryGetValue(filePath, out var item) ? item : null;
     }
 
     public Task<IEnumerable<DriveInfo>> GetAvailableLocationsAsync(CancellationToken cancellationToken = default)

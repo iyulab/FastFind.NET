@@ -74,6 +74,26 @@ public sealed class UnixAdmissionTests
     }
 
     [Fact]
+    public void A_Full_Index_Should_Be_Said_Once_Until_One_In_A_Hundred_Is_Free()
+    {
+        var notice = new FullIndexNotice();
+
+        notice.FirstRefusal().Should().BeTrue();
+        notice.Observe(1000, cap: 1000);
+        notice.Observe(991, cap: 1000);
+        notice.FirstRefusal().Should().BeFalse("a few entries lost at the ceiling are not room");
+
+        notice.Observe(990, cap: 1000);
+        notice.FirstRefusal().Should().BeTrue();
+
+        notice.Reset();
+        notice.FirstRefusal().Should().BeTrue("a new pass says what it finds");
+
+        notice.Observe(4, cap: 5);
+        notice.FirstRefusal().Should().BeTrue("one item is the least room there is");
+    }
+
+    [Fact]
     public async Task A_Monitored_Item_Should_Meet_The_Options_And_The_Cap()
     {
         var index = new MemorySearchIndex();

@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+**The first engines of a process can be created from several threads at once.** The first `FastFinder.CreateSearchEngine` loads the platform
+assembly, which registers its factory. A second call that arrived during that load did not wait for it, found no factory yet and threw
+`PlatformNotSupportedException` («No search engine implementation available for platform …») on a platform that has one. Such a call now waits
+for the load to end; `FastFinder.ValidateSystem` does too.
+
+**A full index is said once, not once per refused file.** With `EnableMonitoring` and an index that holds `MaxFileCount` items, the warning that
+files created after the pass are not added was logged again after every change the engine applied or the options refused — thousands of lines an
+hour on a busy drive. It is now logged at the first refusal, and again only after the index has had room (one in a hundred of the cap, at least one
+item) or a new pass has run. Each refused path is logged at `Debug`.
+
+**Changes still queued when a Windows engine is disposed reach an index that outlives it.** Disposing an engine whose monitor had reported changes
+dropped every one not yet applied, each with a warning, and a store kept files that were deleted. A store, or an index the caller supplied, now gets
+the queued changes, for at most two seconds; what is left is one warning with the count. An index in memory goes with the engine: nothing is waited
+for and nothing is logged.
+
 ## [2.7.0] - 2026-11-15
 
 ### Known limitations
