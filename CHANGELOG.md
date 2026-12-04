@@ -18,6 +18,11 @@ files created after the pass are not added was logged again after every change t
 hour on a busy drive. It is now logged at the first refusal, and again only after the index has had room (one in a hundred of the cap, at least one
 item) or a new pass has run. Each refused path is logged at `Debug`.
 
+**Changes still queued when a Windows engine is disposed reach an index that outlives it.** Disposing an engine whose monitor had reported changes
+dropped every one not yet applied, each with a warning, and a store kept files that were deleted. A store, or an index the caller supplied, now gets
+the queued changes, for at most two seconds; what is left is one warning with the count. An index in memory goes with the engine: nothing is waited
+for and nothing is logged.
+
 ## [2.7.0] - 2026-11-15
 
 ### Known limitations
