@@ -3,6 +3,7 @@ using FastFind.Models;
 using FastFind.Windows.Implementation;
 using FastFind.Windows.Tests.Helpers;
 using AwesomeAssertions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -177,6 +178,53 @@ public class MonitoredChangeAdmissionTests
         (await index.ContainsAsync(@"C:\scripted\after.txt")).Should().BeTrue("a deletion freed a place under the cap");
         index.Count.Should().Be(5);
         engine.TotalIndexedFiles.Should().Be(5);
+    }
+
+    [Fact]
+    public async Task A_Full_Index_Should_Be_Said_Once_Until_It_Has_Had_Room()
+    {
+        var provider = Provider(5);
+        var log = new WarningLog();
+        var index = new WindowsSearchIndex(NullLogger<WindowsSearchIndex>.Instance);
+        using var engine = new WindowsSearchEngineImpl(provider, index, new WindowsSearchEngineOptions(), log);
+        await PassAsync(engine, Options(o => { o.MaxFileCount = 5; o.ExcludedExtensions = new List<string> { ".tmp" }; }));
+
+        // What a busy drive reports: new files, between changes to files the index holds and files the options refuse.
+        for (var i = 0; i < 10; i++)
+        {
+            Create(provider, $@"C:\scripted\new{i}.txt");
+            Create(provider, $@"C:\scripted\scratch{i}.tmp");
+            await ReportAsync(engine, provider,
+                Created($@"C:\scripted\new{i}.txt"),
+                new FileChangeEventArgs(FileChangeType.Modified, @"C:\scripted\f0.txt"),
+                Created($@"C:\scripted\scratch{i}.tmp"));
+        }
+        log.FullIndex.Should().Be(1, "nothing made room, so the fact did not change");
+
+        Create(provider, @"C:\scripted\fills.txt");
+        Create(provider, @"C:\scripted\refused.txt");
+        await ReportAsync(engine, provider,
+            new FileChangeEventArgs(FileChangeType.Deleted, @"C:\scripted\f0.txt"),
+            Created(@"C:\scripted\fills.txt"),
+            Created(@"C:\scripted\refused.txt"));
+        log.FullIndex.Should().Be(2, "the index had room and filled again");
+    }
+
+    private sealed class WarningLog : ILogger<WindowsSearchEngineImpl>
+    {
+        private int _fullIndex;
+
+        public int FullIndex => Volatile.Read(ref _fullIndex);
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning && formatter(state, exception).StartsWith("The index holds MaxFileCount", StringComparison.Ordinal))
+                Interlocked.Increment(ref _fullIndex);
+        }
     }
 
     [Fact]

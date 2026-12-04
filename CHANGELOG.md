@@ -13,6 +13,11 @@ assembly, which registers its factory. A second call that arrived during that lo
 `PlatformNotSupportedException` («No search engine implementation available for platform …») on a platform that has one. Such a call now waits
 for the load to end; `FastFinder.ValidateSystem` does too.
 
+**A full index is said once, not once per refused file.** With `EnableMonitoring` and an index that holds `MaxFileCount` items, the warning that
+files created after the pass are not added was logged again after every change the engine applied or the options refused — thousands of lines an
+hour on a busy drive. It is now logged at the first refusal, and again only after the index has had room (one in a hundred of the cap, at least one
+item) or a new pass has run. Each refused path is logged at `Debug`.
+
 ## [2.7.0] - 2026-11-15
 
 ### Known limitations

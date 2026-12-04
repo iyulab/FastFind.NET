@@ -86,7 +86,7 @@ internal class WindowsSearchEngineImpl : ISearchEngine
     // What the searches answered so far have measured: count, matches, and how long they took.
     private readonly SearchTimingTally _searchTiming = new();
     private long _totalIndexedFiles = 0;
-    private int _monitoringCapLogged;
+    private readonly FullIndexNotice _fullIndexNotice = new();
 
     // The attributes of the directories above the changes the monitor reports, so a burst reads each once.
     private readonly DirectoryAttributeCache _directoryAttributes = new();
@@ -170,6 +170,7 @@ internal class WindowsSearchEngineImpl : ISearchEngine
         }
 
         _currentIndexingOptions = options;
+        _fullIndexNotice.Reset();
         _directoryAttributes.Clear();
 
         // A search that arrives before the index has anything to say is answered from the disk; tell
@@ -942,7 +943,9 @@ internal class WindowsSearchEngineImpl : ISearchEngine
         }
 
         // The statistic describes the index, which monitoring changes after the pass is over.
-        Interlocked.Exchange(ref _totalIndexedFiles, _searchIndex.Count);
+        var count = _searchIndex.Count;
+        Interlocked.Exchange(ref _totalIndexedFiles, count);
+        _fullIndexNotice.Observe(count, _currentIndexingOptions?.MaxFileCount);
     }
 
     /// <summary>
@@ -968,16 +971,14 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             _searchIndex, item, options, cancellationToken, beneathSkippedDirectory: beneathSkipped).ConfigureAwait(false);
         if (outcome == MonitoredOutcome.CapReached)
         {
-            if (Interlocked.Exchange(ref _monitoringCapLogged, 1) == 0)
+            if (_fullIndexNotice.FirstRefusal())
             {
                 _logger.LogWarning(
                     "The index holds MaxFileCount ({MaxFileCount}) items; files created after the pass are not added until some are removed.",
                     options.MaxFileCount);
             }
-        }
-        else
-        {
-            Interlocked.Exchange(ref _monitoringCapLogged, 0);
+
+            _logger.LogDebug("Not added, the index is full: {Path}", item.FullPath);
         }
     }
 
