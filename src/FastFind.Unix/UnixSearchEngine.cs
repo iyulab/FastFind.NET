@@ -139,6 +139,9 @@ internal class UnixSearchEngineImpl : ISearchEngine
 
     // The attributes of the directories above the changes the monitor reports, so a burst reads each once.
     private readonly DirectoryAttributeCache _directoryAttributes = new();
+
+    // A directory the monitor reports without saying what is in it is read again.
+    private readonly DirectoryReading _directoryReading;
     // What the searches answered so far have measured: count, matches, and how long they took.
     private readonly SearchTimingTally _searchTiming = new();
     private TimeSpan _lastIndexingTime;
@@ -215,6 +218,7 @@ internal class UnixSearchEngineImpl : ISearchEngine
         _logger = factory.CreateLogger<UnixSearchEngineImpl>();
         _searchIndex = searchIndex;
         _index = searchIndex ?? new MemorySearchIndex();
+        _directoryReading = new DirectoryReading(_index, _provider, _fullIndexNotice);
     }
 
     /// <inheritdoc/>
@@ -229,6 +233,7 @@ internal class UnixSearchEngineImpl : ISearchEngine
         }
 
         _isIndexing = true;
+        _directoryReading.BeginPass();
         _currentIndexingOptions = options;
         _fullIndexNotice.Reset();
         _directoryAttributes.Clear();
@@ -364,6 +369,9 @@ internal class UnixSearchEngineImpl : ISearchEngine
         finally
         {
             _isIndexing = false;
+
+            foreach (var directory in _directoryReading.EndPass())
+                await UpdateIndexEntryAsync(directory, DateTime.Now, readDirectory: true, CancellationToken.None).ConfigureAwait(false);
         }
     }
 
@@ -734,14 +742,15 @@ internal class UnixSearchEngineImpl : ISearchEngine
             ExcludedPaths = _currentIndexingOptions?.ExcludedPaths.ToList() ?? new List<string>()
         };
 
+        var monitoring = _monitoringCts.Token;
         _monitoringTask = Task.Run(async () =>
         {
             try
             {
                 await foreach (var change in _provider.MonitorChangesAsync(
-                                   locations, options, _monitoringCts.Token).ConfigureAwait(false))
+                                   locations, options, monitoring).ConfigureAwait(false))
                 {
-                    await HandleFileChangeAsync(change).ConfigureAwait(false);
+                    await HandleFileChangeAsync(change, monitoring).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
@@ -756,10 +765,10 @@ internal class UnixSearchEngineImpl : ISearchEngine
             {
                 _isMonitoring = false;
             }
-        }, _monitoringCts.Token);
+        }, monitoring);
     }
 
-    private async Task HandleFileChangeAsync(FileChangeEventArgs change)
+    private async Task HandleFileChangeAsync(FileChangeEventArgs change, CancellationToken cancellationToken)
     {
         try
         {
@@ -771,21 +780,35 @@ internal class UnixSearchEngineImpl : ISearchEngine
             {
                 case FileChangeType.Created:
                 case FileChangeType.Modified:
-                    await UpdateIndexEntryAsync(change.NewPath).ConfigureAwait(false);
+                    // Created says nothing of what a directory holds: it may have been moved here with its contents, or
+                    // stand for one that was removed and made again.
+                    await UpdateIndexEntryAsync(
+                        change.NewPath, change.Timestamp, readDirectory: change.ChangeType == FileChangeType.Created, cancellationToken).ConfigureAwait(false);
                     break;
 
                 case FileChangeType.Deleted:
+                    _directoryReading.Forget(change.NewPath);
                     await RemoveIndexEntryAsync(change.NewPath).ConfigureAwait(false);
                     break;
 
                 case FileChangeType.Renamed:
+                    // A move carries what the index holds of the old path. When that is not the whole picture, or the pair
+                    // is not a move, what the directory brought with it is not in the index yet.
+                    bool? isDirectory = Directory.Exists(change.NewPath) ? true : File.Exists(change.NewPath) ? false : null;
+                    var carried = await _directoryReading.CarriesAsync(change.OldPath, isDirectory, change.Timestamp, cancellationToken).ConfigureAwait(false);
+                    _directoryReading.Forget(change.OldPath);
+                    _directoryReading.Forget(change.NewPath);
                     if (change.OldPath != null)
-                        await MoveIndexEntryAsync(change.OldPath, change.NewPath).ConfigureAwait(false);
-                    await UpdateIndexEntryAsync(change.NewPath).ConfigureAwait(false);
+                        carried &= await MoveIndexEntryAsync(change.OldPath, change.NewPath).ConfigureAwait(false);
+                    await UpdateIndexEntryAsync(change.NewPath, change.Timestamp, readDirectory: !carried, cancellationToken).ConfigureAwait(false);
                     break;
             }
 
             FileChanged?.Invoke(this, change);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Monitoring was stopped.
         }
         catch (Exception ex)
         {
@@ -816,7 +839,8 @@ internal class UnixSearchEngineImpl : ISearchEngine
     /// <summary>
     /// Moves a path — and, for a directory, everything beneath it — to its new location.
     /// </summary>
-    private async Task MoveIndexEntryAsync(string oldPath, string newPath)
+    /// <returns>Whether the pair was applied as a move.</returns>
+    private async Task<bool> MoveIndexEntryAsync(string oldPath, string newPath)
     {
         // A pair whose new path is beneath its old one is not a move; the index follows the file system.
         var applied = await _index.ApplyRenameAsync(
@@ -830,9 +854,14 @@ internal class UnixSearchEngineImpl : ISearchEngine
         }
 
         CountMonitoredChange();
+        return applied;
     }
 
-    private async Task UpdateIndexEntryAsync(string path)
+    /// <param name="path">The path the monitor reported.</param>
+    /// <param name="reported">When it did.</param>
+    /// <param name="readDirectory">Whether a directory's contents are read as well (<see cref="DirectoryReading"/>).</param>
+    /// <param name="cancellationToken">Cancels that reading.</param>
+    private async Task UpdateIndexEntryAsync(string path, DateTime reported, bool readDirectory, CancellationToken cancellationToken)
     {
         try
         {
@@ -905,10 +934,29 @@ internal class UnixSearchEngineImpl : ISearchEngine
 
                         _logger.LogDebug("Not added, the index is full: {Path}", path);
                     }
+
+                    if (readDirectory && item.IsDirectory)
+                    {
+                        var read = await _directoryReading.ReadAsync(item, reported, options, beneathSkipped, cancellationToken).ConfigureAwait(false);
+                        if (read.CapReached)
+                        {
+                            _logger.LogWarning(
+                                "The index holds MaxFileCount ({MaxFileCount}) items; files created after the pass are not added until some are removed.",
+                                options.MaxFileCount);
+                        }
+                    }
                 }
 
                 CountMonitoredChange();
             }
+            else if (readDirectory)
+            {
+                _directoryReading.Missed(path);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

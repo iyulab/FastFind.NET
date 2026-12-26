@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+**A folder that is moved keeps its contents in the index, whatever the move looks like to the monitor.** With `EnableMonitoring`, a folder's
+«created» event added the folder and nothing of what is in it, and a rename whose old path the index did not hold did the same. So a folder moved
+into another folder (which Windows reports as a deletion and a creation), a folder moved in from outside the monitored locations, or on macOS a
+folder renamed several times within one reporting interval stayed in the index without its files, or with files that were gone, until the next
+pass. Such a directory is now listed again with the options of the pass (exclusions, hidden files, `MaxDepth`, `MaxFileCount`): entries that no
+longer exist are removed and the ones the pass would admit are added. A rename the index can apply as a move is still applied without a listing,
+a burst beneath one folder is listed once, and a folder reported while a pass runs is read when the pass has ended.
+
 ## [2.7.1] - 2026-12-04
 
 ### Fixed

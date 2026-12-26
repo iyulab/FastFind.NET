@@ -94,6 +94,12 @@ internal class WindowsSearchEngineImpl : ISearchEngine
     // The attributes of the directories above the changes the monitor reports, so a burst reads each once.
     private readonly DirectoryAttributeCache _directoryAttributes = new();
 
+    // A directory the monitor reports without saying what is in it is read again.
+    private readonly DirectoryReading _directoryReading;
+
+    /// <summary>A directory reported while a pass ran, put back in line when the pass has ended. The report itself was already raised.</summary>
+    private sealed class DirectoryAfterPass(string path) : FileChangeEventArgs(FileChangeType.Created, path);
+
     public WindowsSearchEngineImpl(
         IFileSystemProvider fileSystemProvider,
         ISearchIndex searchIndex,
@@ -104,6 +110,7 @@ internal class WindowsSearchEngineImpl : ISearchEngine
         _searchIndex = searchIndex;
         _options = options;
         _logger = logger;
+        _directoryReading = new DirectoryReading(searchIndex, fileSystemProvider, _fullIndexNotice);
 
         // .NET 10: Channel for high-performance file change processing
         var channelOptions = new BoundedChannelOptions(_options.FileWatcherBufferSize)
@@ -203,6 +210,7 @@ internal class WindowsSearchEngineImpl : ISearchEngine
         var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token, indexingCts.Token);
         var monitoringCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token);
 
+        _directoryReading.BeginPass();
         _indexingTask = Task.Run(async () =>
         {
             try
@@ -221,6 +229,16 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             {
                 indexingCts.Dispose();
                 combinedCts.Dispose();
+
+                try
+                {
+                    foreach (var directory in _directoryReading.EndPass())
+                        await _fileChangeWriter.WriteAsync(new DirectoryAfterPass(directory), _engineLifetimeCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ChannelClosedException or ObjectDisposedException)
+                {
+                    _logger.LogDebug("The engine is being disposed; directories reported during the pass are not read");
+                }
             }
         }, CancellationToken.None); // always runs: a pass stopped before it began must still end as one, and release its sources
 
@@ -847,7 +865,8 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             try
             {
                 await ProcessFileChangeAsync(change, cancellationToken).ConfigureAwait(false);
-                FileChanged?.Invoke(this, change);
+                if (change is not DirectoryAfterPass)
+                    FileChanged?.Invoke(this, change);
             }
             catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
@@ -924,23 +943,39 @@ internal class WindowsSearchEngineImpl : ISearchEngine
                 var fileItem = await _fileSystemProvider.GetFileInfoAsync(change.NewPath, cancellationToken).ConfigureAwait(false);
                 if (fileItem != null)
                 {
-                    await IndexIfAdmittedAsync(fileItem, cancellationToken).ConfigureAwait(false);
+                    // Created says nothing of what a directory holds: it may have been moved here with its contents, or
+                    // stand for one that was removed and made again.
+                    await IndexIfAdmittedAsync(
+                        fileItem, change.Timestamp, readDirectory: change.ChangeType == FileChangeType.Created, cancellationToken).ConfigureAwait(false);
+                }
+                else if (change.ChangeType == FileChangeType.Created)
+                {
+                    _directoryReading.Missed(change.NewPath);
                 }
                 break;
 
             // A directory's deletion or rename arrives as one event for the directory; the tree
             // operations carry it to everything indexed beneath it.
             case FileChangeType.Deleted:
+                _directoryReading.Forget(change.NewPath);
                 await _searchIndex.RemoveTreeAsync(change.NewPath, cancellationToken).ConfigureAwait(false);
                 break;
 
             case FileChangeType.Renamed:
+                // A move carries what the index holds of the old path. When that is not the whole picture, or the pair is
+                // not a move, what the directory brought with it is not in the index yet.
+                var renamedFileItem = await _fileSystemProvider.GetFileInfoAsync(change.NewPath, cancellationToken).ConfigureAwait(false);
+                var carried = await _directoryReading.CarriesAsync(
+                    change.OldPath, renamedFileItem?.IsDirectory, change.Timestamp, cancellationToken).ConfigureAwait(false);
+                _directoryReading.Forget(change.OldPath);
+                _directoryReading.Forget(change.NewPath);
                 if (!string.IsNullOrEmpty(change.OldPath))
                 {
                     // A pair whose new path is beneath its old one is not a move (a directory cannot move
                     // into itself); applying it would re-root every descendant once more per event.
                     var applied = await _searchIndex.ApplyRenameAsync(
                         change.OldPath, change.NewPath, _fileSystemProvider.ExistsAsync, cancellationToken).ConfigureAwait(false);
+                    carried &= applied;
                     if (!applied)
                     {
                         _logger.LogWarning(
@@ -948,10 +983,13 @@ internal class WindowsSearchEngineImpl : ISearchEngine
                             change.OldPath, change.NewPath);
                     }
                 }
-                var renamedFileItem = await _fileSystemProvider.GetFileInfoAsync(change.NewPath, cancellationToken).ConfigureAwait(false);
                 if (renamedFileItem != null)
                 {
-                    await IndexIfAdmittedAsync(renamedFileItem, cancellationToken).ConfigureAwait(false);
+                    await IndexIfAdmittedAsync(renamedFileItem, change.Timestamp, readDirectory: !carried, cancellationToken).ConfigureAwait(false);
+                }
+                else if (!carried)
+                {
+                    _directoryReading.Missed(change.NewPath);
                 }
                 break;
         }
@@ -966,7 +1004,11 @@ internal class WindowsSearchEngineImpl : ISearchEngine
     /// Puts an item a monitor reported into the index if the indexing pass would have admitted it
     /// (<see cref="IndexingAdmission.IndexMonitoredAsync"/>), and says once when the cap refuses it.
     /// </summary>
-    private async Task IndexIfAdmittedAsync(FileItem item, CancellationToken cancellationToken)
+    /// <param name="item">The item as the file system describes it.</param>
+    /// <param name="reported">When the monitor reported it.</param>
+    /// <param name="readDirectory">Whether a directory's contents are read as well (<see cref="DirectoryReading"/>).</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    private async Task IndexIfAdmittedAsync(FileItem item, DateTime reported, bool readDirectory, CancellationToken cancellationToken)
     {
         var options = _currentIndexingOptions;
         if (options is null)
@@ -993,6 +1035,17 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             }
 
             _logger.LogDebug("Not added, the index is full: {Path}", item.FullPath);
+        }
+
+        if (readDirectory && item.IsDirectory)
+        {
+            var read = await _directoryReading.ReadAsync(item, reported, options, beneathSkipped, cancellationToken).ConfigureAwait(false);
+            if (read.CapReached)
+            {
+                _logger.LogWarning(
+                    "The index holds MaxFileCount ({MaxFileCount}) items; files created after the pass are not added until some are removed.",
+                    options.MaxFileCount);
+            }
         }
     }
 

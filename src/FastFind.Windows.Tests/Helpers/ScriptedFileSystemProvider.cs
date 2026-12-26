@@ -33,6 +33,12 @@ internal sealed class ScriptedFileSystemProvider : IFileSystemProvider
     /// <summary>When set, the enumeration throws this after yielding every item.</summary>
     public Exception? ThrowAfterItems { get; set; }
 
+    /// <summary>The directories the engine listed by themselves, in order.</summary>
+    public System.Collections.Concurrent.ConcurrentQueue<string> Listings { get; } = new();
+
+    /// <summary>When set, the listing of a directory throws this after its items.</summary>
+    public Exception? ThrowInListing { get; set; }
+
     /// <summary>Lets a held enumeration begin.</summary>
     public void Release() => _gate.TrySetResult();
 
@@ -53,6 +59,20 @@ internal sealed class ScriptedFileSystemProvider : IFileSystemProvider
         IEnumerable<string> locations, IndexingOptions options,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        // A directory the engine reads again is listed from the "disk"; the pass yields its script.
+        if (locations.ToArray() is [var directory] && OnDisk.TryGetValue(directory, out var entry) && entry.IsDirectory)
+        {
+            Listings.Enqueue(directory);
+            foreach (var item in OnDisk.Values.ToArray())
+            {
+                if (SearchQueryEvaluator.IsUnder(item.DirectoryPath, directory, includeSubdirectories: true))
+                    yield return item;
+            }
+
+            if (ThrowInListing is not null) throw ThrowInListing;
+            yield break;
+        }
+
         await _gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
 
         foreach (var item in Items)
