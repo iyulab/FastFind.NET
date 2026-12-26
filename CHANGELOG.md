@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+**Changes a monitor could not report are found all the same.** With `EnableMonitoring`, a burst of changes can overflow the watcher's buffer, or be
+dropped because nobody took them in time. That was logged and nothing more: files created, deleted or renamed in the burst were wrong in the index
+until the next pass. Now the directories the index holds that were written since the loss began are listed again, each by itself and without a pass over
+the location, and what differs is applied and raised through `FileChanged` like a reported change. Losses are gathered for two seconds, and
+after each look there is a rest of twenty times what it took, so a drive that overflows all day costs little. A file that was only written to during
+the loss keeps its old size and time until its next change, and on a file system that keeps no time for a directory (FAT, exFAT) nothing is found. This is the
+file-system watcher; monitoring from the NTFS change journal (elevated processes) does not use it yet.
+
+### Changed
+
+- The watcher's buffer is 64 KB by default (`WindowsSearchEngineOptions.FileWatcherBufferSize`, `MonitoringOptions.BufferSize`; it was 8 or 16 KB), which
+  overflows less often. The engine's queue of changes no longer takes its length from it.
+- On Linux and macOS 10,000 reported changes may wait for the engine instead of 500.
+
 ## [2.7.2] - 2026-12-26
 
 ### Fixed

@@ -49,4 +49,10 @@
     <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);WINDOWS_PACKAGE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\FastFind.Unix.Tests\Core\LostChangesTests.cs" Link="Integration\LostChangesTests.cs" />
+  </ItemGroup>
 </Project>

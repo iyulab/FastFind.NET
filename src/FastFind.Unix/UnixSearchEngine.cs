@@ -745,12 +745,32 @@ internal class UnixSearchEngineImpl : ISearchEngine
         var monitoring = _monitoringCts.Token;
         _monitoringTask = Task.Run(async () =>
         {
+            // A sweep for lost changes compares directories beside the reported changes; the index takes one at a time.
+            using var turn = new SemaphoreSlim(1, 1);
+            var sweep = new LostChangeSweep(_index, async (directory, ct) =>
+            {
+                await turn.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    await CompareAndApplyAsync(directory, ct).ConfigureAwait(false);
+                }
+                finally { turn.Release(); }
+            }, () => _directoryReading.PassRunning, _logger);
+
             try
             {
                 await foreach (var change in _provider.MonitorChangesAsync(
                                    locations, options, monitoring).ConfigureAwait(false))
                 {
-                    await HandleFileChangeAsync(change, monitoring).ConfigureAwait(false);
+                    if (change is LostChanges lost)
+                    {
+                        sweep.Report(lost, monitoring);
+                        continue;
+                    }
+
+                    await turn.WaitAsync(monitoring).ConfigureAwait(false);
+                    try { await HandleFileChangeAsync(change, monitoring).ConfigureAwait(false); }
+                    finally { turn.Release(); }
                 }
             }
             catch (OperationCanceledException)
@@ -767,6 +787,34 @@ internal class UnixSearchEngineImpl : ISearchEngine
             }
         }, monitoring);
     }
+
+    private async Task CompareAndApplyAsync(DirectoryToCompare directory, CancellationToken cancellationToken)
+    {
+        foreach (var unreported in await CompareDirectoryAsync(directory.NewPath, cancellationToken).ConfigureAwait(false))
+        {
+            if (unreported is DirectoryToCompare below)
+                await CompareAndApplyAsync(below, cancellationToken).ConfigureAwait(false);
+            else
+                await HandleFileChangeAsync(unreported, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<IReadOnlyList<FileChangeEventArgs>> CompareDirectoryAsync(string path, CancellationToken cancellationToken)
+    {
+        if (_currentIndexingOptions is not { } options
+            || await _provider.GetFileInfoAsync(path, cancellationToken).ConfigureAwait(false) is not { IsDirectory: true } directory)
+            return [];
+
+        return await _directoryReading.CompareAsync(
+            directory, options, await IsBeneathSkippedAsync(path, options).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>A pass does not enter a hidden directory below its location, so nothing beneath one belongs to what it indexed.</summary>
+    private Task<bool> IsBeneathSkippedAsync(string path, IndexingOptions options) =>
+        IndexingAdmission.IsBeneathSkippedDirectoryAsync(
+            path, options.GetEffectiveSearchLocations(), options,
+            (directory, _) => Task.FromResult(DirectAttributes.Read(directory)),
+            cache: _directoryAttributes);
 
     private async Task HandleFileChangeAsync(FileChangeEventArgs change, CancellationToken cancellationToken)
     {
@@ -915,11 +963,7 @@ internal class UnixSearchEngineImpl : ISearchEngine
                 }
                 else
                 {
-                    // A pass does not enter a hidden directory below its location, so nothing beneath one belongs to what it indexed.
-                    var beneathSkipped = await IndexingAdmission.IsBeneathSkippedDirectoryAsync(
-                        item.FullPath, options.GetEffectiveSearchLocations(), options,
-                        (directory, _) => Task.FromResult(DirectAttributes.Read(directory)),
-                        cache: _directoryAttributes).ConfigureAwait(false);
+                    var beneathSkipped = await IsBeneathSkippedAsync(item.FullPath, options).ConfigureAwait(false);
 
                     var outcome = await IndexingAdmission.IndexMonitoredAsync(
                         _index, item, options, beneathSkippedDirectory: beneathSkipped).ConfigureAwait(false);

@@ -194,9 +194,9 @@ public class MonitoringOptions
     public bool MonitorDirectories { get; set; } = true;
 
     /// <summary>
-    /// Buffer size for change notifications
+    /// Buffer size in bytes for change notifications, per location
     /// </summary>
-    public int BufferSize { get; set; } = 8192;
+    public int BufferSize { get; set; } = 64 * 1024;
 
     /// <summary>
     /// Debounce interval to avoid duplicate notifications

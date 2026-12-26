@@ -400,7 +400,8 @@ internal class WindowsFileSystemProvider : IFileSystemProvider, IAsyncDisposable
     {
         ThrowIfDisposed();
 
-        var changeQueue = new PendingChanges(MaxPendingChanges);
+        var loss = new ChangeLoss();
+        var changeQueue = new PendingChanges(MaxPendingChanges, loss);
         var watchers = new List<FileSystemWatcher>();
 
         try
@@ -419,22 +420,26 @@ internal class WindowsFileSystemProvider : IFileSystemProvider, IAsyncDisposable
                 };
 
                 if (options.MonitorCreation)
-                    watcher.Created += (s, e) => EnqueueChange(changeQueue, FileChangeType.Created, e.FullPath);
+                    watcher.Created += (s, e) => EnqueueChange(changeQueue, location, FileChangeType.Created, e.FullPath);
 
                 if (options.MonitorModification)
-                    watcher.Changed += (s, e) => EnqueueChange(changeQueue, FileChangeType.Modified, e.FullPath);
+                    watcher.Changed += (s, e) => EnqueueChange(changeQueue, location, FileChangeType.Modified, e.FullPath);
 
                 if (options.MonitorDeletion)
-                    watcher.Deleted += (s, e) => EnqueueChange(changeQueue, FileChangeType.Deleted, e.FullPath);
+                    watcher.Deleted += (s, e) => EnqueueChange(changeQueue, location, FileChangeType.Deleted, e.FullPath);
 
                 if (options.MonitorRename)
-                    watcher.Renamed += (s, e) => EnqueueRename(changeQueue, e.OldFullPath, e.FullPath);
+                    watcher.Renamed += (s, e) => EnqueueRename(changeQueue, location, e.OldFullPath, e.FullPath);
 
-                // An overflowed or failed watcher has lost events the index will never see; say so.
-                watcher.Error += (s, e) => _logger.LogWarning(e.GetException(),
-                    "The file system watcher for {Location} reported an error; changes may have been missed and the index may disagree with the file system",
-                    location);
+                // An overflowed or failed watcher has lost events; what they changed has to be looked for.
+                watcher.Error += (s, e) =>
+                {
+                    loss.Lost(location);
+                    _logger.LogWarning(e.GetException(),
+                        "The file system watcher for {Location} reported an error; changes were missed", location);
+                };
 
+                loss.Seen(location);
                 watcher.EnableRaisingEvents = true;
                 watchers.Add(watcher);
                 _watchers[location] = watcher;
@@ -458,9 +463,12 @@ internal class WindowsFileSystemProvider : IFileSystemProvider, IAsyncDisposable
                 if (dropped > 0)
                 {
                     _logger.LogWarning(
-                        "{Dropped} file system changes were dropped because processing fell behind (more than {Limit} pending); the index may disagree with the file system",
+                        "{Dropped} file system changes were dropped because processing fell behind (more than {Limit} pending)",
                         dropped, MaxPendingChanges);
                 }
+
+                foreach (var lost in loss.Take())
+                    yield return lost;
 
                 while (changeQueue.TryDequeue(out var change))
                 {
@@ -641,13 +649,15 @@ internal class WindowsFileSystemProvider : IFileSystemProvider, IAsyncDisposable
     /// </summary>
     internal const int MaxPendingChanges = 100_000;
 
-    private static void EnqueueChange(PendingChanges queue, FileChangeType changeType, string path)
+    private static void EnqueueChange(PendingChanges queue, string location, FileChangeType changeType, string path)
     {
+        queue.Loss.Seen(location);
         queue.Enqueue(new FileChangeEventArgs(changeType, path));
     }
 
-    private static void EnqueueRename(PendingChanges queue, string oldPath, string newPath)
+    private static void EnqueueRename(PendingChanges queue, string location, string oldPath, string newPath)
     {
+        queue.Loss.Seen(location);
         queue.Enqueue(new FileChangeEventArgs(FileChangeType.Renamed, newPath, null, oldPath));
     }
 
@@ -659,7 +669,14 @@ internal class WindowsFileSystemProvider : IFileSystemProvider, IAsyncDisposable
         private int _pending;
         private long _dropped;
 
-        public PendingChanges(int limit) => _limit = limit;
+        public PendingChanges(int limit, ChangeLoss? loss = null)
+        {
+            _limit = limit;
+            Loss = loss ?? new ChangeLoss();
+        }
+
+        /// <summary>Told of every change that is not kept.</summary>
+        public ChangeLoss Loss { get; }
 
         public void Enqueue(FileChangeEventArgs change)
         {
@@ -667,6 +684,7 @@ internal class WindowsFileSystemProvider : IFileSystemProvider, IAsyncDisposable
             {
                 Interlocked.Decrement(ref _pending);
                 Interlocked.Increment(ref _dropped);
+                Loss.Dropped(change.Timestamp);
                 return;
             }
 

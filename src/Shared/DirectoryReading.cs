@@ -55,6 +55,12 @@ internal sealed class DirectoryReading(ISearchIndex index, IFileSystemProvider p
         }
     }
 
+    /// <summary>Whether a pass is running.</summary>
+    public bool PassRunning
+    {
+        get { lock (_gate) return _passes > 0; }
+    }
+
     /// <summary>A pass has ended.</summary>
     /// <returns>The directories reported while it ran; the caller reads them now.</returns>
     public IReadOnlyList<string> EndPass()
@@ -159,11 +165,7 @@ internal sealed class DirectoryReading(ISearchIndex index, IFileSystemProvider p
         if (DepthBelowLocation(path, options) is not { } depth)
             return default; // not in a location the pass read
 
-        var isLink = (directory.Attributes & FileAttributes.ReparsePoint) != 0;
-        var entered = !beneathSkippedDirectory
-            && IndexingAdmission.Admits(directory, options)
-            && !(isLink && !options.FollowSymlinks)
-            && !(options.MaxDepth is { } deepest && depth > deepest);
+        var entered = Enters(directory, options, depth, beneathSkippedDirectory);
 
         var listed = new List<FastFileItem>();
         if (entered)
@@ -225,6 +227,97 @@ internal sealed class DirectoryReading(ISearchIndex index, IFileSystemProvider p
         }
 
         return new Outcome(listed.Count, removed, full && fullIndex.FirstRefusal());
+    }
+
+    /// <summary>
+    /// What differs between a directory's own entries and what the index holds of them, as the changes that were not reported:
+    /// removals first, then what is new, then files with another size or time. The caller applies them like reported ones.
+    /// </summary>
+    /// <remarks>
+    /// Only the directory itself is listed. A new subdirectory is a creation, which reads what is in it; one whose time is not
+    /// the one the index holds is handed back to be compared too.
+    /// </remarks>
+    /// <param name="directory">The directory, as the file system describes it.</param>
+    /// <param name="options">The options of the last pass.</param>
+    /// <param name="beneathSkippedDirectory">Whether it lies beneath a directory a pass does not enter.</param>
+    /// <param name="cancellationToken">Cancels the listing.</param>
+    public async Task<IReadOnlyList<FileChangeEventArgs>> CompareAsync(
+        FileItem directory, IndexingOptions options, bool beneathSkippedDirectory, CancellationToken cancellationToken)
+    {
+        var path = directory.FullPath;
+        if (DepthBelowLocation(path, options) is not { } depth || !Enters(directory, options, depth, beneathSkippedDirectory))
+            return [];
+
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var listed = new Dictionary<string, FastFileItem>(comparer);
+        var own = ForDirectory(options, depth);
+        own.MaxDepth = 0;
+        await foreach (var item in provider.EnumerateFilesAsync([path], own, cancellationToken).ConfigureAwait(false))
+        {
+            if (!comparer.Equals(item.FullPath, path)) listed[item.FullPath] = item.ToFastFileItem();
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!await provider.ExistsAsync(path, cancellationToken).ConfigureAwait(false))
+            return []; // gone; the directory that held it was written too
+
+        var removed = new List<FileChangeEventArgs>();
+        var modified = new List<FileChangeEventArgs>();
+        await foreach (var held in index.GetByDirectoryAsync(path, recursive: false, cancellationToken).ConfigureAwait(false))
+        {
+            if (comparer.Equals(held.FullPath, path)) continue;
+            if (!listed.Remove(held.FullPath, out var now))
+            {
+                // Not listed is not the same as gone, as in ReadAsync.
+                if (!await provider.ExistsAsync(held.FullPath, cancellationToken).ConfigureAwait(false))
+                    removed.Add(new FileChangeEventArgs(FileChangeType.Deleted, held.FullPath));
+            }
+            else if (now.IsDirectory != held.IsDirectory)
+            {
+                // The name stands for something else now.
+                removed.Add(new FileChangeEventArgs(FileChangeType.Deleted, held.FullPath));
+                listed[held.FullPath] = now;
+            }
+            else if (held.ModifiedTime.Ticks != 0
+                && (!SameTime(held.ModifiedTime, now.ModifiedTime) || (!now.IsDirectory && now.Size != held.Size)))
+            {
+                modified.Add(new FileChangeEventArgs(FileChangeType.Modified, held.FullPath));
+
+                // Another directory may have taken this one's name, and it brings its own, older time with it.
+                if (now.IsDirectory) modified.Add(new DirectoryToCompare(held.FullPath));
+            }
+        }
+
+        // A full index refuses new entries; what it lacks for that reason is not a change nobody reported.
+        var room = options.MaxFileCount is { } cap ? Math.Max(0, cap - index.Count) + removed.Count : long.MaxValue;
+        foreach (var created in listed.Keys)
+        {
+            if (room-- <= 0) break;
+            removed.Add(new FileChangeEventArgs(FileChangeType.Created, created));
+        }
+
+        removed.AddRange(modified);
+        return removed;
+    }
+
+    /// <summary>Whether a time the index holds is the file system's; a store may keep whole seconds.</summary>
+    private static bool SameTime(DateTime held, DateTime now)
+    {
+        var (a, b) = (held.ToUniversalTime().Ticks, now.ToUniversalTime().Ticks);
+        return a == b || (a % TimeSpan.TicksPerSecond == 0 && a == b - b % TimeSpan.TicksPerSecond);
+    }
+
+    /// <summary>Whether a pass lists what is in <paramref name="directory"/>, <paramref name="depth"/> levels below a location.</summary>
+    private static bool Enters(FileItem directory, IndexingOptions options, int depth, bool beneathSkippedDirectory)
+    {
+        // A pass starts in its location whatever that is; the root of a drive is hidden and a system directory.
+        if (depth == 0) return true;
+
+        var isLink = (directory.Attributes & FileAttributes.ReparsePoint) != 0;
+        return !beneathSkippedDirectory
+            && IndexingAdmission.Admits(directory, options)
+            && !(isLink && !options.FollowSymlinks)
+            && !(options.MaxDepth is { } deepest && depth > deepest);
     }
 
     /// <summary>How many levels <paramref name="path"/> lies below the deepest location that holds it; <c>null</c> when none does.</summary>

@@ -26,6 +26,7 @@
     <Compile Include="..\Shared\DirectoryReading.cs" Link="Shared\DirectoryReading.cs" />
     <Compile Include="..\Shared\FileEntryTable.cs" Link="Shared\FileEntryTable.cs" />
     <Compile Include="..\Shared\IndexingAdmission.cs" Link="Shared\IndexingAdmission.cs" />
+    <Compile Include="..\Shared\LostChanges.cs" Link="Shared\LostChanges.cs" />
     <Compile Include="..\Shared\ResultCap.cs" Link="Shared\ResultCap.cs" />
     <Compile Include="..\Shared\SearchTimingTally.cs" Link="Shared\SearchTimingTally.cs" />
   </ItemGroup>

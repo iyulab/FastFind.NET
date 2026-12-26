@@ -234,7 +234,7 @@ public static class WindowsSearchEngine
 
             // Buffer optimization
             FileEnumerationBufferSize = processorCount >= 8 ? 128 * 1024 : 64 * 1024,
-            FileWatcherBufferSize = processorCount >= 8 ? 16384 : 8192,
+            FileWatcherBufferSize = 64 * 1024,
 
             // Advanced features
             EnableRealtimeMonitoring = true,
@@ -450,9 +450,11 @@ public class WindowsSearchEngineOptions
     public bool EnableRealtimeMonitoring { get; set; } = true;
 
     /// <summary>
-    /// File system watcher buffer size
+    /// The size in bytes of the buffer each monitored location's file system watcher collects changes in, 64 KB by default: the
+    /// most Windows takes for a location on the network, and room for some hundred changes at once. When a burst overflows it,
+    /// the changes in it are not reported and the engine compares the directories written meanwhile with the index.
     /// </summary>
-    public int FileWatcherBufferSize { get; set; } = 8192;
+    public int FileWatcherBufferSize { get; set; } = 64 * 1024;
 
     /// <summary>
     /// Whether to use Windows volume snapshot service integration

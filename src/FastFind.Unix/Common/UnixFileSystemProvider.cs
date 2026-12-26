@@ -405,13 +405,14 @@ internal abstract class UnixFileSystemProvider : IFileSystemProvider
     {
         ThrowIfDisposed();
 
-        var channelOptions = new BoundedChannelOptions(500)
+        var channelOptions = new BoundedChannelOptions(MaxPendingChanges)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = true,
             SingleWriter = false
         };
-        var channel = Channel.CreateBounded<FileChangeEventArgs>(channelOptions);
+        var loss = new ChangeLoss();
+        var channel = Channel.CreateBounded<FileChangeEventArgs>(channelOptions, dropped => loss.Dropped(dropped.Timestamp));
 
         var watchers = new List<FileSystemWatcher>();
 
@@ -421,6 +422,12 @@ internal abstract class UnixFileSystemProvider : IFileSystemProvider
             {
                 if (!Directory.Exists(location))
                     continue;
+
+                void Report(FileChangeEventArgs change)
+                {
+                    loss.Seen(location);
+                    channel.Writer.TryWrite(change);
+                }
 
                 var watcher = new FileSystemWatcher(location)
                 {
@@ -436,29 +443,30 @@ internal abstract class UnixFileSystemProvider : IFileSystemProvider
 
                 if (options.MonitorCreation || options.MonitorModification)
                 {
-                    watcher.Created += (_, e) => TryWriteChange(channel.Writer, FileChangeType.Created, e.FullPath);
-                    watcher.Changed += (_, e) => TryWriteChange(channel.Writer, FileChangeType.Modified, e.FullPath);
+                    watcher.Created += (_, e) => Report(new FileChangeEventArgs(FileChangeType.Created, e.FullPath));
+                    watcher.Changed += (_, e) => Report(new FileChangeEventArgs(FileChangeType.Modified, e.FullPath));
                 }
 
                 if (options.MonitorDeletion)
                 {
-                    watcher.Deleted += (_, e) => TryWriteChange(channel.Writer, FileChangeType.Deleted, e.FullPath);
+                    watcher.Deleted += (_, e) => Report(new FileChangeEventArgs(FileChangeType.Deleted, e.FullPath));
                 }
 
                 if (options.MonitorRename)
                 {
                     watcher.Renamed += (_, e) =>
-                    {
-                        var args = new FileChangeEventArgs(FileChangeType.Renamed, e.FullPath, oldPath: e.OldFullPath);
-                        channel.Writer.TryWrite(args);
-                    };
+                        Report(new FileChangeEventArgs(FileChangeType.Renamed, e.FullPath, oldPath: e.OldFullPath));
                 }
 
                 watcher.Error += (_, e) =>
                 {
+                    // The reader looks for losses after each item; this one only wakes it.
+                    loss.Lost(location);
+                    channel.Writer.TryWrite(new LostChanges(location, DateTime.UtcNow));
                     Logger.LogWarning(e.GetException(), "FileSystemWatcher error for: {Path}", location);
                 };
 
+                loss.Seen(location);
                 watcher.EnableRaisingEvents = true;
                 watchers.Add(watcher);
                 _watchers.TryAdd(location, watcher);
@@ -466,6 +474,12 @@ internal abstract class UnixFileSystemProvider : IFileSystemProvider
 
             await foreach (var change in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
+                foreach (var lost in loss.Take())
+                    yield return lost;
+
+                if (change is LostChanges)
+                    continue;
+
                 var scoped = FileChangeScope.RestrictToIncluded(change, options.ExcludedPaths);
                 if (scoped is not null)
                     yield return scoped;
@@ -581,11 +595,11 @@ internal abstract class UnixFileSystemProvider : IFileSystemProvider
         }
     }
 
-    private static void TryWriteChange(ChannelWriter<FileChangeEventArgs> writer, FileChangeType changeType, string path)
-    {
-        var args = new FileChangeEventArgs(changeType, path);
-        writer.TryWrite(args);
-    }
+    /// <summary>
+    /// How many reported changes may wait for the engine. Past it the oldest is dropped and what it changed is looked for
+    /// (<see cref="ChangeLoss"/>); unpacking an archive reports thousands within a moment.
+    /// </summary>
+    internal const int MaxPendingChanges = 10_000;
 
     protected static Interfaces.DriveType MapDriveType(System.IO.DriveType driveType)
     {

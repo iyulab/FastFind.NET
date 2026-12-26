@@ -94,6 +94,9 @@ internal class WindowsSearchEngineImpl : ISearchEngine
     // The attributes of the directories above the changes the monitor reports, so a burst reads each once.
     private readonly DirectoryAttributeCache _directoryAttributes = new();
 
+    // Changes taken from the monitor and not applied yet; past it the monitor waits.
+    private const int MaxQueuedChanges = 16_384;
+
     // A directory the monitor reports without saying what is in it is read again.
     private readonly DirectoryReading _directoryReading;
 
@@ -113,7 +116,7 @@ internal class WindowsSearchEngineImpl : ISearchEngine
         _directoryReading = new DirectoryReading(searchIndex, fileSystemProvider, _fullIndexNotice);
 
         // .NET 10: Channel for high-performance file change processing
-        var channelOptions = new BoundedChannelOptions(_options.FileWatcherBufferSize)
+        var channelOptions = new BoundedChannelOptions(MaxQueuedChanges)
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
@@ -862,25 +865,55 @@ internal class WindowsSearchEngineImpl : ISearchEngine
                 continue;
             }
 
-            try
-            {
-                await ProcessFileChangeAsync(change, cancellationToken).ConfigureAwait(false);
-                if (change is not DirectoryAfterPass)
-                    FileChanged?.Invoke(this, change);
-            }
-            catch (Exception) when (cancellationToken.IsCancellationRequested)
-            {
-                _changesNotApplied++;
-            }
-            catch (Exception ex)
-            {
-                // Warning, not Debug: the change is dropped and the index no longer follows the file system
-                // for this path, which a consumer at its default log level could not otherwise see.
-                _logger.LogWarning(ex, "A {ChangeType} change was dropped, the index may disagree with the file system for {Path}",
-                    change.ChangeType, change.NewPath);
-            }
+            await ApplyChangeAsync(change, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private async Task ApplyChangeAsync(FileChangeEventArgs change, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (change is DirectoryToCompare)
+            {
+                // Changes the monitor lost: each is applied and raised as if it had been reported now.
+                foreach (var unreported in await CompareDirectoryAsync(change.NewPath, cancellationToken).ConfigureAwait(false))
+                    await ApplyChangeAsync(unreported, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            await ProcessFileChangeAsync(change, cancellationToken).ConfigureAwait(false);
+            if (change is not DirectoryAfterPass)
+                FileChanged?.Invoke(this, change);
+        }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            _changesNotApplied++;
+        }
+        catch (Exception ex)
+        {
+            // Warning, not Debug: the change is dropped and the index no longer follows the file system
+            // for this path, which a consumer at its default log level could not otherwise see.
+            _logger.LogWarning(ex, "A {ChangeType} change was dropped, the index may disagree with the file system for {Path}",
+                change.ChangeType, change.NewPath);
+        }
+    }
+
+    private async Task<IReadOnlyList<FileChangeEventArgs>> CompareDirectoryAsync(string path, CancellationToken cancellationToken)
+    {
+        if (_currentIndexingOptions is not { } options
+            || await _fileSystemProvider.GetFileInfoAsync(path, cancellationToken).ConfigureAwait(false) is not { IsDirectory: true } directory)
+            return [];
+
+        return await _directoryReading.CompareAsync(
+            directory, options, await IsBeneathSkippedAsync(path, options, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>A pass does not enter a hidden directory below its location, so nothing beneath one belongs to what it indexed.</summary>
+    private Task<bool> IsBeneathSkippedAsync(string path, IndexingOptions options, CancellationToken cancellationToken) =>
+        IndexingAdmission.IsBeneathSkippedDirectoryAsync(
+            path, options.GetEffectiveSearchLocations(), options,
+            (directory, ct) => _fileSystemProvider.GetAttributesAsync(directory, ct),
+            cancellationToken, _directoryAttributes);
 
     /// <summary>
     /// .NET 10: Enhanced monitoring worker with channel-based communication
@@ -901,9 +934,18 @@ internal class WindowsSearchEngineImpl : ISearchEngine
 
             _logger.LogInformation("Starting enhanced file system monitoring for: {Locations}", string.Join(", ", locations));
 
+            var sweep = new LostChangeSweep(
+                _searchIndex, (directory, ct) => _fileChangeWriter.WriteAsync(directory, ct).AsTask(), () => _directoryReading.PassRunning, _logger);
+
             // .NET 10: Channel-based change processing for better throughput
             await foreach (var change in _fileSystemProvider.MonitorChangesAsync(locations, monitoringOptions, cancellationToken).ConfigureAwait(false))
             {
+                if (change is LostChanges lost)
+                {
+                    sweep.Report(lost, cancellationToken);
+                    continue;
+                }
+
                 // Write to channel for asynchronous processing
                 if (!_fileChangeWriter.TryWrite(change))
                 {
@@ -1017,11 +1059,7 @@ internal class WindowsSearchEngineImpl : ISearchEngine
             return;
         }
 
-        // A pass does not enter a hidden directory below its location, so nothing beneath one belongs to what it indexed.
-        var beneathSkipped = await IndexingAdmission.IsBeneathSkippedDirectoryAsync(
-            item.FullPath, options.GetEffectiveSearchLocations(), options,
-            (directory, ct) => _fileSystemProvider.GetAttributesAsync(directory, ct),
-            cancellationToken, _directoryAttributes).ConfigureAwait(false);
+        var beneathSkipped = await IsBeneathSkippedAsync(item.FullPath, options, cancellationToken).ConfigureAwait(false);
 
         var outcome = await IndexingAdmission.IndexMonitoredAsync(
             _searchIndex, item, options, cancellationToken, beneathSkippedDirectory: beneathSkipped).ConfigureAwait(false);
