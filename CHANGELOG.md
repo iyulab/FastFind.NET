@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-26
+
 ### Fixed
 
 **Changes a monitor could not report are found all the same.** With `EnableMonitoring`, a burst of changes can overflow the watcher's buffer, or be
