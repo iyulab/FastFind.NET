@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.7.2] - 2026-12-26
+
 ### Fixed
 
 **A folder that is moved keeps its contents in the index, whatever the move looks like to the monitor.** With `EnableMonitoring`, a folder's
