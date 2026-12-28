@@ -1,6 +1,6 @@
 # FastFind.NET
 
-Ultra-high performance cross-platform file search library for .NET 10
+Cross-platform file search for .NET 10: one query definition on every backend, NTFS change-journal enumeration, live monitoring, and an optional disk-backed index
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![.NET](https://img.shields.io/badge/.NET-10.0-blue.svg)](https://dotnet.microsoft.com/)
